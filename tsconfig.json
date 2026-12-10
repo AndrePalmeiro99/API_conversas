@@ -7,8 +7,8 @@
     "noEmit": true,
     "strict": true,
     "skipLibCheck": true,
-    "lib": ["ES2022", "DOM"],
+    "lib": ["ES2022"],
     "types": ["node"]
   },
-  "include": ["*.ts", "server", "src"]
+  "include": ["*.ts", "server"]
 }
