@@ -17,6 +17,11 @@ import {
   type OpcoesTodasConversas,
   type OpcoesStreamConversas,
 } from './banco.ts';
+import {
+  ehNavegador,
+  executarDiagnostico,
+  renderizarHtmlStatus,
+} from './status.ts';
 
 const SEPARADOR_CSV = ';';
 // Atenção: na view a direção está invertida — mensagens DO contato vêm como 'Empresa → Contato'
@@ -50,6 +55,13 @@ function responderJson(res: ServerResponse, status: number, payload: unknown): v
   res.statusCode = status;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.end(JSON.stringify(payload));
+}
+
+function responderHtml(res: ServerResponse, status: number, html: string): void {
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  res.end(html);
 }
 
 /** Lê e valida os filtros da query string para busca legada/CSV. */
@@ -184,7 +196,12 @@ function catalogoEndpoints() {
     descricao: 'API de leitura de conversas do backup SQLite.',
     endpoints: [
       { metodo: 'GET', rota: '/', descricao: 'Alias de /api com os endpoints disponíveis.' },
-      { metodo: 'GET', rota: '/api', descricao: 'Lista os endpoints disponíveis.' },
+      { metodo: 'GET', rota: '/api', descricao: 'Lista os endpoints disponíveis (ou status em HTML no navegador).' },
+      {
+        metodo: 'GET',
+        rota: '/api/status',
+        descricao: 'Diagnóstico detalhado dos recursos da API (HTML no navegador ou JSON).',
+      },
       { metodo: 'GET', rota: '/api/health', descricao: 'Status da API e disponibilidade do banco.' },
       {
         metodo: 'GET',
@@ -242,7 +259,29 @@ export function tratarRequisicaoApi(req: IncomingMessage, res: ServerResponse): 
   const pathname = url.pathname.replace(/\/+$/, '') || '/';
 
   if (pathname === '/' || pathname === '/api') {
+    if (ehNavegador(req, url)) {
+      const relatorio = executarDiagnostico({
+        caminhoBanco: cfg.caminhoBanco,
+        apiKeyConfigurada: Boolean(cfg.apiKey),
+      });
+      responderHtml(res, relatorio.ok ? 200 : 503, renderizarHtmlStatus(relatorio));
+      return;
+    }
     responderJson(res, 200, catalogoEndpoints());
+    return;
+  }
+
+  if (pathname === '/api/status') {
+    const relatorio = executarDiagnostico({
+      caminhoBanco: cfg.caminhoBanco,
+      apiKeyConfigurada: Boolean(cfg.apiKey),
+    });
+    const status = relatorio.ok ? 200 : 503;
+    if (ehNavegador(req, url)) {
+      responderHtml(res, status, renderizarHtmlStatus(relatorio));
+    } else {
+      responderJson(res, status, relatorio);
+    }
     return;
   }
 

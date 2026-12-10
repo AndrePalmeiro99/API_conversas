@@ -33,6 +33,7 @@ if (executadoDiretamente) {
     const base = `http://${HOST}:${PORT}`;
     console.log(`API de conversas rodando em ${base}`);
     console.log(`  GET ${base}/api`);
+    console.log(`  GET ${base}/api/status`);
     console.log(`  GET ${base}/api/health`);
     console.log(`  GET ${base}/api/conversas/todas`);
     console.log(`  GET ${base}/api/conversas/todas/stream`);
