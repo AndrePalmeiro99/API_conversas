@@ -1,8 +1,8 @@
 /**
  * banco.ts
  *
- * Lógica compartilhada entre o script CLI (exportar-conversas.ts) e a
- * API HTTP (server/api.ts).
+ * Lógica compartilhada entre o script CLI (exportar-conversas.ts), a
+ * API HTTP (server/api.ts) e o servidor de desenvolvimento do Vite (vite.config.ts).
  *
  * Usa o módulo nativo `node:sqlite` (Node >= 22.13), sem dependências
  * compiladas — evita o erro de build do better-sqlite3 no Node 24.

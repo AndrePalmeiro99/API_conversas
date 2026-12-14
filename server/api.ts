@@ -1,7 +1,8 @@
 /**
  * api.ts
  *
- * Handler HTTP da API de leitura do backup SQLite de conversas e mensagens.
+ * Handler HTTP compartilhado entre o servidor standalone (server/index.ts)
+ * e os middlewares de desenvolvimento/preview do Vite (vite.config.ts).
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -195,7 +196,7 @@ function catalogoEndpoints() {
     ok: true,
     descricao: 'API de leitura de conversas do backup SQLite.',
     endpoints: [
-      { metodo: 'GET', rota: '/', descricao: 'Alias de /api com os endpoints disponíveis.' },
+      { metodo: 'GET', rota: '/', descricao: 'Interface web de visualização e exportação CSV (quando buildada em dist/).' },
       { metodo: 'GET', rota: '/api', descricao: 'Lista os endpoints disponíveis (ou status em HTML no navegador).' },
       {
         metodo: 'GET',
@@ -237,38 +238,41 @@ function catalogoEndpoints() {
 }
 
 /**
- * Trata todas as requisições HTTP recebidas pela API.
+ * Trata rotas `/api` e `/api/*`. Retorna `true` se a requisição foi atendida pela API.
  */
-export function tratarRequisicaoApi(req: IncomingMessage, res: ServerResponse): void {
+export function tratarRequisicaoApi(req: IncomingMessage, res: ServerResponse): boolean {
+  if (!req.url) return false;
+
+  const url = new URL(req.url, 'http://localhost');
+  const pathname = url.pathname.replace(/\/+$/, '') || '/';
+  if (pathname !== '/api' && !pathname.startsWith('/api/')) return false;
+
   const cfg = obterConfig();
   aplicarCors(res, cfg.corsOrigin);
 
   if (req.method === 'OPTIONS') {
     res.statusCode = 204;
     res.end();
-    return;
+    return true;
   }
 
   if (req.method !== 'GET') {
     res.setHeader('Allow', 'GET, OPTIONS');
     responderJson(res, 405, { erro: 'Método não permitido. Use GET.' });
-    return;
+    return true;
   }
 
-  const url = new URL(req.url || '/', 'http://localhost');
-  const pathname = url.pathname.replace(/\/+$/, '') || '/';
-
-  if (pathname === '/' || pathname === '/api') {
+  if (pathname === '/api') {
     if (ehNavegador(req, url)) {
       const relatorio = executarDiagnostico({
         caminhoBanco: cfg.caminhoBanco,
         apiKeyConfigurada: Boolean(cfg.apiKey),
       });
       responderHtml(res, relatorio.ok ? 200 : 503, renderizarHtmlStatus(relatorio));
-      return;
+      return true;
     }
     responderJson(res, 200, catalogoEndpoints());
-    return;
+    return true;
   }
 
   if (pathname === '/api/status') {
@@ -282,7 +286,7 @@ export function tratarRequisicaoApi(req: IncomingMessage, res: ServerResponse): 
     } else {
       responderJson(res, status, relatorio);
     }
-    return;
+    return true;
   }
 
   if (pathname === '/api/health') {
@@ -290,17 +294,17 @@ export function tratarRequisicaoApi(req: IncomingMessage, res: ServerResponse): 
       ok: true,
       bancoDisponivel: fs.existsSync(cfg.caminhoBanco),
     });
-    return;
+    return true;
   }
 
   if (!autorizar(req, url, cfg.apiKey)) {
     responderJson(res, 401, { erro: 'Não autorizado. Informe API_KEY válida.' });
-    return;
+    return true;
   }
 
   if (!fs.existsSync(cfg.caminhoBanco)) {
     responderJson(res, 503, { erro: `Banco SQLite não encontrado em "${cfg.caminhoBanco}".` });
-    return;
+    return true;
   }
 
   try {
@@ -311,7 +315,7 @@ export function tratarRequisicaoApi(req: IncomingMessage, res: ServerResponse): 
         valorEntrada: VALOR_DIRECAO_ENTRADA,
         ...resultado,
       });
-      return;
+      return true;
     }
 
     if (pathname === '/api/conversas/todas/stream') {
@@ -323,7 +327,7 @@ export function tratarRequisicaoApi(req: IncomingMessage, res: ServerResponse): 
           res.destroy(erro as Error);
         }
       });
-      return;
+      return true;
     }
 
     if (pathname === '/api/conversas') {
@@ -337,7 +341,7 @@ export function tratarRequisicaoApi(req: IncomingMessage, res: ServerResponse): 
           valorEntrada: VALOR_DIRECAO_ENTRADA,
           ...resultado,
         });
-        return;
+        return true;
       }
 
       const filtros = lerFiltros(url, cfg.limiteMensagens);
@@ -349,32 +353,32 @@ export function tratarRequisicaoApi(req: IncomingMessage, res: ServerResponse): 
         limiteAtingido: cfg.limiteMensagens > 0 && mensagens.length >= cfg.limiteMensagens,
         conversas,
       });
-      return;
+      return true;
     }
 
     if (pathname.startsWith('/api/conversas/')) {
       const segmento = pathname.slice('/api/conversas/'.length);
       if (!segmento || segmento.includes('/')) {
         responderJson(res, 404, { erro: 'Rota não encontrada. Consulte GET /api.' });
-        return;
+        return true;
       }
       let id: string;
       try {
         id = decodeURIComponent(segmento);
       } catch {
         responderJson(res, 400, { erro: 'ID de conversa inválido.' });
-        return;
+        return true;
       }
       const conversa = buscarConversaPorId(cfg.caminhoBanco, id);
       if (!conversa) {
         responderJson(res, 404, { erro: `Conversa "${id}" não encontrada.` });
-        return;
+        return true;
       }
       responderJson(res, 200, {
         valorEntrada: VALOR_DIRECAO_ENTRADA,
         conversa,
       });
-      return;
+      return true;
     }
 
     if (pathname === '/api/csv') {
@@ -389,12 +393,14 @@ export function tratarRequisicaoApi(req: IncomingMessage, res: ServerResponse): 
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
       res.setHeader('Content-Disposition', `attachment; filename="${nome}"`);
       res.end(csv);
-      return;
+      return true;
     }
 
     responderJson(res, 404, { erro: 'Rota não encontrada. Consulte GET /api.' });
   } catch (erro) {
     responderJson(res, 400, { erro: (erro as Error).message });
   }
+
+  return true;
 }
 

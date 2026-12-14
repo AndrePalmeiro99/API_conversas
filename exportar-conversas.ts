@@ -5,7 +5,7 @@
  * para CSV: uma linha por conversa (mensagens concatenadas) e, opcionalmente,
  * um CSV detalhado com uma linha por mensagem.
  *
- * A lógica de consulta/CSV fica em ./server/banco.ts (compartilhada com a API HTTP).
+ * A lógica de consulta/CSV fica em ./server/banco.ts (compartilhada com a API HTTP e o site Vite).
  */
 
 import fs from 'node:fs';
