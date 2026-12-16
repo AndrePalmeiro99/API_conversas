@@ -9,8 +9,10 @@
  *   GET /api/conversas/todas?pagina=&porPagina=&incluirMensagens=&ordem=&status=&inicio=&fim=
  *   GET /api/conversas/todas/stream?incluirMensagens=&ordem=&status=&inicio=&fim=&limite=
  *   GET /api/conversas/:id
+ *   GET /api/conversas/:id/pdf
  *   GET /api/conversas?filtro=&palavra=&inicio=&fim=
  *   GET /api/csv?modo=resumo|detalhado&filtro=&palavra=&inicio=&fim=
+ *   GET /api/pdf?filtro=&palavra=&inicio=&fim=
  */
 
 import { defineConfig, type Plugin } from 'vite';
@@ -43,7 +45,7 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     open: true,
-    // Não observar o banco de 3,7 GB nem CSVs gerados
-    watch: { ignored: ['**/*.sqlite', '**/*.db', '**/*.csv'] },
+    // Não observar CSVs gerados
+    watch: { ignored: ['**/*.csv'] },
   },
 });

@@ -5,10 +5,7 @@
  */
 
 import type { IncomingMessage } from 'node:http';
-import fs from 'node:fs';
-import path from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
-import { abrirBanco } from './banco.ts';
+import { diagnosticarBanco } from './banco.ts';
 
 export type NivelStatus = 'ok' | 'erro' | 'alerta';
 
@@ -42,13 +39,6 @@ export function ehNavegador(req: IncomingMessage, url: URL): boolean {
   return accept.includes('text/html');
 }
 
-function formatarTamanho(bytes: number): string {
-  const gb = bytes / (1024 ** 3);
-  if (gb >= 1) return `${gb.toFixed(2).replace('.', ',')} GB`;
-  const mb = bytes / (1024 ** 2);
-  return `${mb.toFixed(1).replace('.', ',')} MB`;
-}
-
 function escaparHtml(texto: string): string {
   return texto.replace(/[&<>"']/g, (c) => ({
     '&': '&amp;',
@@ -64,18 +54,18 @@ function adicionarDependentesErro(itens: ItemDiagnostico[], motivo: string): voi
     ['Todas as conversas', 'GET /api/conversas/todas'],
     ['Detalhe de conversa e mensagens', 'GET /api/conversas/:id'],
     ['Streaming NDJSON', 'GET /api/conversas/todas/stream'],
-    ['Busca filtrada e CSV', 'GET /api/conversas | GET /api/csv'],
+    ['Busca filtrada, CSV e PDF', 'GET /api/conversas | GET /api/csv | GET /api/pdf'],
   ];
   for (const [nome, rota] of rotas) {
     itens.push({ nome, rota, status: 'erro', detalhe: motivo });
   }
 }
 
-/** Executa verificações rápidas de saúde e disponibilidade dos endpoints da API. */
-export function executarDiagnostico(opcoes: {
-  caminhoBanco: string;
+/** Executa verificações rápidas de saúde e disponibilidade dos endpoints da API (PostgreSQL). */
+export async function executarDiagnostico(opcoes: {
+  databaseUrl: string;
   apiKeyConfigurada: boolean;
-}): RelatorioStatus {
+}): Promise<RelatorioStatus> {
   const itens: ItemDiagnostico[] = [];
 
   itens.push({
@@ -101,150 +91,24 @@ export function executarDiagnostico(opcoes: {
         }
   );
 
-  const nomeArquivo = path.basename(opcoes.caminhoBanco) || opcoes.caminhoBanco;
-  if (!fs.existsSync(opcoes.caminhoBanco)) {
+  const databaseUrl = opcoes.databaseUrl.trim();
+  if (!databaseUrl) {
     itens.push({
-      nome: 'Arquivo do banco SQLite',
-      rota: 'CAMINHO_BANCO',
+      nome: 'Banco PostgreSQL configurado',
+      rota: 'DATABASE_URL',
       status: 'erro',
-      detalhe: `Arquivo "${nomeArquivo}" não encontrado no caminho configurado`,
+      detalhe: 'Variável DATABASE_URL não configurada',
     });
     itens.push({
-      nome: 'Conexão SQLite (somente leitura)',
+      nome: 'Conexão PostgreSQL',
       rota: 'SELECT 1',
       status: 'erro',
-      detalhe: 'Indisponível porque o banco não foi encontrado',
+      detalhe: 'Indisponível porque DATABASE_URL não foi configurada',
     });
-    adicionarDependentesErro(itens, 'Indisponível porque o banco não foi encontrado');
+    adicionarDependentesErro(itens, 'Indisponível porque DATABASE_URL não foi configurada');
   } else {
-    let detalheArquivo = `Arquivo "${nomeArquivo}" encontrado`;
-    try {
-      const stats = fs.statSync(opcoes.caminhoBanco);
-      detalheArquivo = `Arquivo "${nomeArquivo}" disponível (${formatarTamanho(stats.size)})`;
-    } catch {
-      // Mantém descrição básica se statSync falhar.
-    }
-    itens.push({
-      nome: 'Arquivo do banco SQLite',
-      rota: 'CAMINHO_BANCO',
-      status: 'ok',
-      detalhe: detalheArquivo,
-    });
-
-    let db: DatabaseSync | null = null;
-    try {
-      const t0 = Date.now();
-      db = abrirBanco(opcoes.caminhoBanco);
-      db.prepare('SELECT 1').get();
-      itens.push({
-        nome: 'Conexão SQLite (somente leitura)',
-        rota: 'SELECT 1',
-        status: 'ok',
-        detalhe: 'Banco aberto com sucesso em modo somente leitura',
-        tempoMs: Date.now() - t0,
-      });
-
-      let exemploId: string | null = null;
-      try {
-        const t1 = Date.now();
-        const { total } = db.prepare('SELECT COUNT(*) AS total FROM conversas').get() as unknown as {
-          total: number;
-        };
-        const primeira = db
-          .prepare('SELECT id FROM conversas ORDER BY criado_em DESC LIMIT 1')
-          .get() as unknown as { id: string } | undefined;
-        exemploId = primeira?.id ?? null;
-        itens.push({
-          nome: 'Todas as conversas',
-          rota: 'GET /api/conversas/todas',
-          status: 'ok',
-          detalhe: `${total.toLocaleString('pt-BR')} conversas disponíveis`,
-          tempoMs: Date.now() - t1,
-        });
-      } catch (erro) {
-        itens.push({
-          nome: 'Todas as conversas',
-          rota: 'GET /api/conversas/todas',
-          status: 'erro',
-          detalhe: (erro as Error).message,
-        });
-      }
-
-      try {
-        const t2 = Date.now();
-        if (exemploId) {
-          db.prepare('SELECT COUNT(*) AS total FROM mensagens WHERE conversa_id = ?').get(exemploId);
-        } else {
-          db.prepare('SELECT 1 FROM mensagens LIMIT 1').get();
-        }
-        itens.push({
-          nome: 'Detalhe de conversa e mensagens',
-          rota: 'GET /api/conversas/:id',
-          status: 'ok',
-          detalhe: 'Leitura de mensagens por conversa funcionando',
-          tempoMs: Date.now() - t2,
-        });
-      } catch (erro) {
-        itens.push({
-          nome: 'Detalhe de conversa e mensagens',
-          rota: 'GET /api/conversas/:id',
-          status: 'erro',
-          detalhe: (erro as Error).message,
-        });
-      }
-
-      try {
-        const t3 = Date.now();
-        const stmt = db.prepare('SELECT id FROM conversas ORDER BY criado_em DESC LIMIT 1');
-        for (const _ of stmt.iterate()) {
-          break;
-        }
-        itens.push({
-          nome: 'Streaming NDJSON',
-          rota: 'GET /api/conversas/todas/stream',
-          status: 'ok',
-          detalhe: 'Streaming de conversas operacional',
-          tempoMs: Date.now() - t3,
-        });
-      } catch (erro) {
-        itens.push({
-          nome: 'Streaming NDJSON',
-          rota: 'GET /api/conversas/todas/stream',
-          status: 'erro',
-          detalhe: (erro as Error).message,
-        });
-      }
-
-      try {
-        const t4 = Date.now();
-        db.prepare('SELECT 1 FROM vw_conversas LIMIT 1').get();
-        db.prepare('SELECT 1 FROM vw_mensagens LIMIT 1').get();
-        itens.push({
-          nome: 'Busca filtrada e CSV',
-          rota: 'GET /api/conversas | GET /api/csv',
-          status: 'ok',
-          detalhe: 'Views de filtro e exportação CSV disponíveis',
-          tempoMs: Date.now() - t4,
-        });
-      } catch (erro) {
-        itens.push({
-          nome: 'Busca filtrada e CSV',
-          rota: 'GET /api/conversas | GET /api/csv',
-          status: 'erro',
-          detalhe: (erro as Error).message,
-        });
-      }
-    } catch (erro) {
-      itens.push({
-        nome: 'Conexão SQLite (somente leitura)',
-        rota: 'SELECT 1',
-        status: 'erro',
-        detalhe: (erro as Error).message,
-      });
-      adicionarDependentesErro(itens, 'Falha ao abrir o banco SQLite');
-    } finally {
-      db?.close();
-    }
+    const itensPg = await diagnosticarBanco(databaseUrl);
+    itens.push(...itensPg);
   }
 
   let okCount = 0;

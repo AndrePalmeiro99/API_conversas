@@ -6,7 +6,6 @@
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import fs from 'node:fs';
 import {
   buscarMensagens,
   agruparConversas,
@@ -15,6 +14,7 @@ import {
   listarTodasConversas,
   buscarConversaPorId,
   gerarTodasConversas,
+  testarConexao,
   type OpcoesTodasConversas,
   type OpcoesStreamConversas,
 } from './banco.ts';
@@ -23,14 +23,20 @@ import {
   executarDiagnostico,
   renderizarHtmlStatus,
 } from './status.ts';
+import {
+  gerarPdfConversas,
+  nomeArquivoSeguro,
+  type ConversaPdf,
+} from './pdf.ts';
+
+class ErroValidacao extends Error {}
 
 const SEPARADOR_CSV = ';';
-// Atenção: na view a direção está invertida — mensagens DO contato vêm como 'Empresa → Contato'
 const VALOR_DIRECAO_ENTRADA = 'Empresa → Contato';
 
 function obterConfig() {
   return {
-    caminhoBanco: process.env.CAMINHO_BANCO || './backup_conversas_20260818.sqlite',
+    databaseUrl: (process.env.DATABASE_URL || '').trim(),
     corsOrigin: process.env.CORS_ORIGIN || '*',
     apiKey: process.env.API_KEY || '',
     limiteMensagens: Number(process.env.LIMITE_MENSAGENS ?? 0),
@@ -65,14 +71,33 @@ function responderHtml(res: ServerResponse, status: number, html: string): void 
   res.end(html);
 }
 
+function responderPdf(
+  res: ServerResponse,
+  buffer: Buffer,
+  nomeArquivo: string,
+  inline: boolean
+): void {
+  res.statusCode = 200;
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', `${inline ? 'inline' : 'attachment'}; filename="${nomeArquivo}"`);
+  res.setHeader('Content-Length', String(buffer.length));
+  res.end(buffer);
+}
+
+function nomePdfConversa(conversa: Pick<ConversaPdf, 'contato_nome' | 'conversa_id'>): string {
+  const contato = nomeArquivoSeguro(conversa.contato_nome || 'contato') || 'contato';
+  const idCurto = nomeArquivoSeguro(String(conversa.conversa_id)).slice(0, 8) || 'id';
+  return `conversa_${contato}_${idCurto}.pdf`;
+}
+
 /** Lê e valida os filtros da query string para busca legada/CSV. */
 function lerFiltros(url: URL, limite: number) {
   const filtroNome = (url.searchParams.get('filtro') ?? '').trim();
   const palavraChave = (url.searchParams.get('palavra') ?? '').trim() || null;
   const dataInicio = url.searchParams.get('inicio') || null;
   const dataFim = url.searchParams.get('fim') || null;
-  if (!filtroNome && !palavraChave) throw new Error('Informe o nome do contato ou uma palavra-chave.');
-  if (dataInicio && dataFim && dataInicio > dataFim) throw new Error('Data de início maior que a data de fim.');
+  if (!filtroNome && !palavraChave) throw new ErroValidacao('Informe o nome do contato ou uma palavra-chave.');
+  if (dataInicio && dataFim && dataInicio > dataFim) throw new ErroValidacao('Data de início maior que a data de fim.');
   return { filtroNome, palavraChave, dataInicio, dataFim, limite };
 }
 
@@ -90,7 +115,7 @@ function normalizarData(valor: string | null, fimDia: boolean): string | null {
   if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(comEspaco)) {
     return comEspaco;
   }
-  throw new Error(`Data inválida: "${valor}". Use YYYY-MM-DD ou YYYY-MM-DD HH:MM:SS.`);
+  throw new ErroValidacao(`Data inválida: "${valor}". Use YYYY-MM-DD ou YYYY-MM-DD HH:MM:SS.`);
 }
 
 function lerInteiro(
@@ -103,7 +128,7 @@ function lerInteiro(
   if (valor === null || valor.trim() === '') return padrao;
   const n = Number(valor);
   if (!Number.isInteger(n) || n < min || n > max) {
-    throw new Error(`Parâmetro "${nome}" deve ser um inteiro entre ${min} e ${max}.`);
+    throw new ErroValidacao(`Parâmetro "${nome}" deve ser um inteiro entre ${min} e ${max}.`);
   }
   return n;
 }
@@ -118,7 +143,7 @@ function lerOrdem(valor: string | null): 'asc' | 'desc' {
   if (!valor || !valor.trim()) return 'desc';
   const v = valor.trim().toLowerCase();
   if (v === 'asc' || v === 'desc') return v;
-  throw new Error('Parâmetro "ordem" deve ser "asc" ou "desc".');
+  throw new ErroValidacao('Parâmetro "ordem" deve ser "asc" ou "desc".');
 }
 
 function lerOpcoesTodas(url: URL): OpcoesTodasConversas {
@@ -131,7 +156,7 @@ function lerOpcoesTodas(url: URL): OpcoesTodasConversas {
   const dataInicio = normalizarData(url.searchParams.get('inicio'), false);
   const dataFim = normalizarData(url.searchParams.get('fim'), true);
   if (dataInicio && dataFim && dataInicio > dataFim) {
-    throw new Error('Data de início maior que a data de fim.');
+    throw new ErroValidacao('Data de início maior que a data de fim.');
   }
   return { pagina, porPagina, incluirMensagens, ordem, status, dataInicio, dataFim };
 }
@@ -143,7 +168,7 @@ function lerOpcoesStream(url: URL): OpcoesStreamConversas {
   const dataInicio = normalizarData(url.searchParams.get('inicio'), false);
   const dataFim = normalizarData(url.searchParams.get('fim'), true);
   if (dataInicio && dataFim && dataInicio > dataFim) {
-    throw new Error('Data de início maior que a data de fim.');
+    throw new ErroValidacao('Data de início maior que a data de fim.');
   }
   const limite = lerInteiro(url.searchParams.get('limite'), 0, 0, Number.MAX_SAFE_INTEGER, 'limite');
   return { incluirMensagens, ordem, status, dataInicio, dataFim, limite };
@@ -151,7 +176,7 @@ function lerOpcoesStream(url: URL): OpcoesStreamConversas {
 
 async function responderStreamTodas(
   res: ServerResponse,
-  caminhoBanco: string,
+  cfg: ReturnType<typeof obterConfig>,
   opcoes: OpcoesStreamConversas
 ): Promise<void> {
   res.statusCode = 200;
@@ -163,9 +188,10 @@ async function responderStreamTodas(
     encerrado = true;
   });
 
-  const gen = gerarTodasConversas(caminhoBanco, opcoes);
+  const fonte = gerarTodasConversas(cfg.databaseUrl, opcoes);
+
   try {
-    for (const conversa of gen) {
+    for await (const conversa of fonte) {
       if (encerrado || res.destroyed) break;
       const podeContinuar = res.write(`${JSON.stringify(conversa)}\n`);
       if (!podeContinuar) {
@@ -184,7 +210,7 @@ async function responderStreamTodas(
       }
     }
   } finally {
-    gen.return(undefined);
+    await fonte.return?.(undefined);
     if (!res.destroyed && !res.writableEnded) {
       res.end();
     }
@@ -194,7 +220,7 @@ async function responderStreamTodas(
 function catalogoEndpoints() {
   return {
     ok: true,
-    descricao: 'API de leitura de conversas do backup SQLite.',
+    descricao: 'API de leitura de conversas no PostgreSQL.',
     endpoints: [
       { metodo: 'GET', rota: '/', descricao: 'Interface web de visualização e exportação CSV (quando buildada em dist/).' },
       { metodo: 'GET', rota: '/api', descricao: 'Lista os endpoints disponíveis (ou status em HTML no navegador).' },
@@ -233,8 +259,262 @@ function catalogoEndpoints() {
         descricao: 'Exporta conversas filtradas em CSV (resumo ou detalhado).',
         parametros: ['modo', 'filtro', 'palavra', 'inicio', 'fim'],
       },
+      {
+        metodo: 'GET',
+        rota: '/api/pdf',
+        descricao: 'Exporta conversa específica (?conversaId=) ou grupo filtrado em PDF estilo chat.',
+        parametros: ['conversaId', 'filtro', 'palavra', 'inicio', 'fim', 'inline'],
+      },
+      {
+        metodo: 'GET',
+        rota: '/api/conversas/:id/pdf',
+        descricao: 'Exporta uma conversa específica em PDF estilo chat.',
+        parametros: ['inline'],
+      },
     ],
   };
+}
+
+async function processarRequisicaoApi(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  pathname: string,
+  cfg: ReturnType<typeof obterConfig>
+): Promise<void> {
+  if (pathname === '/api') {
+    if (ehNavegador(req, url)) {
+      const relatorio = await executarDiagnostico({
+        databaseUrl: cfg.databaseUrl,
+        apiKeyConfigurada: Boolean(cfg.apiKey),
+      });
+      responderHtml(res, relatorio.ok ? 200 : 503, renderizarHtmlStatus(relatorio));
+      return;
+    }
+    responderJson(res, 200, catalogoEndpoints());
+    return;
+  }
+
+  if (pathname === '/api/status') {
+    const relatorio = await executarDiagnostico({
+      databaseUrl: cfg.databaseUrl,
+      apiKeyConfigurada: Boolean(cfg.apiKey),
+    });
+    const status = relatorio.ok ? 200 : 503;
+    if (ehNavegador(req, url)) {
+      responderHtml(res, status, renderizarHtmlStatus(relatorio));
+    } else {
+      responderJson(res, status, relatorio);
+    }
+    return;
+  }
+
+  if (pathname === '/api/health') {
+    const bancoDisponivel = cfg.databaseUrl ? await testarConexao(cfg.databaseUrl) : false;
+    responderJson(res, 200, {
+      ok: true,
+      banco: 'postgres',
+      bancoDisponivel,
+    });
+    return;
+  }
+
+  if (!autorizar(req, url, cfg.apiKey)) {
+    responderJson(res, 401, { erro: 'Não autorizado. Informe API_KEY válida.' });
+    return;
+  }
+
+  if (!cfg.databaseUrl) {
+    responderJson(res, 503, { erro: 'Variável DATABASE_URL não configurada.' });
+    return;
+  }
+
+  const buscarPorId = (id: string) => buscarConversaPorId(cfg.databaseUrl, id);
+  const listarTodas = (opcoes: OpcoesTodasConversas) => listarTodasConversas(cfg.databaseUrl, opcoes);
+  const consultarMensagens = (filtros: ReturnType<typeof lerFiltros>) =>
+    buscarMensagens(cfg.databaseUrl, filtros);
+
+  try {
+    if (pathname === '/api/conversas/todas') {
+      const opcoes = lerOpcoesTodas(url);
+      const resultado = await listarTodas(opcoes);
+      responderJson(res, 200, {
+        valorEntrada: VALOR_DIRECAO_ENTRADA,
+        ...resultado,
+      });
+      return;
+    }
+
+    if (pathname === '/api/conversas/todas/stream') {
+      const opcoes = lerOpcoesStream(url);
+      await responderStreamTodas(res, cfg, opcoes);
+      return;
+    }
+
+    if (pathname === '/api/conversas') {
+      const filtroNome = (url.searchParams.get('filtro') ?? '').trim();
+      const palavraChave = (url.searchParams.get('palavra') ?? '').trim();
+
+      if (!filtroNome && !palavraChave) {
+        const opcoes = lerOpcoesTodas(url);
+        const resultado = await listarTodas(opcoes);
+        responderJson(res, 200, {
+          valorEntrada: VALOR_DIRECAO_ENTRADA,
+          ...resultado,
+        });
+        return;
+      }
+
+      const filtros = lerFiltros(url, cfg.limiteMensagens);
+      const mensagens = await consultarMensagens(filtros);
+      const conversas = agruparConversas(mensagens);
+      responderJson(res, 200, {
+        valorEntrada: VALOR_DIRECAO_ENTRADA,
+        totalMensagens: mensagens.length,
+        limiteAtingido: cfg.limiteMensagens > 0 && mensagens.length >= cfg.limiteMensagens,
+        conversas,
+      });
+      return;
+    }
+
+    if (pathname.startsWith('/api/conversas/') && pathname.endsWith('/pdf')) {
+      const segmento = pathname.slice('/api/conversas/'.length, -'/pdf'.length);
+      if (!segmento || segmento.includes('/')) {
+        responderJson(res, 404, { erro: 'Rota não encontrada. Consulte GET /api.' });
+        return;
+      }
+      let id: string;
+      try {
+        id = decodeURIComponent(segmento);
+      } catch {
+        responderJson(res, 400, { erro: 'ID de conversa inválido.' });
+        return;
+      }
+      const conversa = await buscarPorId(id);
+      if (!conversa) {
+        responderJson(res, 404, { erro: `Conversa "${id}" não encontrada.` });
+        return;
+      }
+      const inline = lerBooleano(url.searchParams.get('inline'));
+      const conversaPdf: ConversaPdf = {
+        conversa_id: conversa.conversa_id,
+        contato_nome: conversa.contato_nome,
+        contato_telefone: conversa.contato_telefone,
+        primeira_mensagem: conversa.mensagens?.[0]?.criado_em ?? conversa.criado_em ?? undefined,
+        ultima_mensagem:
+          conversa.mensagens?.[conversa.mensagens.length - 1]?.criado_em ??
+          conversa.ultima_interacao_em ??
+          undefined,
+        total_mensagens: conversa.total_mensagens,
+        mensagens: conversa.mensagens ?? [],
+      };
+      const buffer = await gerarPdfConversas([conversaPdf], { valorEntrada: VALOR_DIRECAO_ENTRADA });
+      responderPdf(res, buffer, nomePdfConversa(conversaPdf), inline);
+      return;
+    }
+
+    if (pathname.startsWith('/api/conversas/')) {
+      const segmento = pathname.slice('/api/conversas/'.length);
+      if (!segmento || segmento.includes('/')) {
+        responderJson(res, 404, { erro: 'Rota não encontrada. Consulte GET /api.' });
+        return;
+      }
+      let id: string;
+      try {
+        id = decodeURIComponent(segmento);
+      } catch {
+        responderJson(res, 400, { erro: 'ID de conversa inválido.' });
+        return;
+      }
+      const conversa = await buscarPorId(id);
+      if (!conversa) {
+        responderJson(res, 404, { erro: `Conversa "${id}" não encontrada.` });
+        return;
+      }
+      responderJson(res, 200, {
+        valorEntrada: VALOR_DIRECAO_ENTRADA,
+        conversa,
+      });
+      return;
+    }
+
+    if (pathname === '/api/csv') {
+      const filtros = lerFiltros(url, cfg.limiteMensagens);
+      const mensagens = await consultarMensagens(filtros);
+      const conversas = agruparConversas(mensagens);
+      const detalhado = url.searchParams.get('modo') === 'detalhado';
+      const csv = detalhado
+        ? gerarCsvDetalhado(conversas, SEPARADOR_CSV, VALOR_DIRECAO_ENTRADA)
+        : gerarCsvResumo(conversas, SEPARADOR_CSV, VALOR_DIRECAO_ENTRADA);
+      const nome = detalhado ? 'conversas_detalhado.csv' : 'conversas.csv';
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${nome}"`);
+      res.end(csv);
+      return;
+    }
+
+    if (pathname === '/api/pdf') {
+      const inline = lerBooleano(url.searchParams.get('inline'));
+      const conversaId = (url.searchParams.get('conversaId') ?? '').trim();
+
+      if (conversaId) {
+        const conversa = await buscarPorId(conversaId);
+        if (!conversa) {
+          responderJson(res, 404, { erro: `Conversa "${conversaId}" não encontrada.` });
+          return;
+        }
+        const conversaPdf: ConversaPdf = {
+          conversa_id: conversa.conversa_id,
+          contato_nome: conversa.contato_nome,
+          contato_telefone: conversa.contato_telefone,
+          primeira_mensagem: conversa.mensagens?.[0]?.criado_em ?? conversa.criado_em ?? undefined,
+          ultima_mensagem:
+            conversa.mensagens?.[conversa.mensagens.length - 1]?.criado_em ??
+            conversa.ultima_interacao_em ??
+            undefined,
+          total_mensagens: conversa.total_mensagens,
+          mensagens: conversa.mensagens ?? [],
+        };
+        const buffer = await gerarPdfConversas([conversaPdf], { valorEntrada: VALOR_DIRECAO_ENTRADA });
+        responderPdf(res, buffer, nomePdfConversa(conversaPdf), inline);
+        return;
+      }
+
+      const filtros = lerFiltros(url, cfg.limiteMensagens);
+      const mensagens = await consultarMensagens(filtros);
+      const conversas = agruparConversas(mensagens);
+      if (conversas.length === 0) {
+        responderJson(res, 404, { erro: 'Nenhuma conversa encontrada para gerar PDF.' });
+        return;
+      }
+
+      const partesSub: string[] = [];
+      if (filtros.filtroNome) partesSub.push(`Contato: ${filtros.filtroNome}`);
+      if (filtros.palavraChave) partesSub.push(`Palavra: ${filtros.palavraChave}`);
+      if (filtros.dataInicio || filtros.dataFim) {
+        partesSub.push(`Periodo: ${filtros.dataInicio ?? '...'} ate ${filtros.dataFim ?? '...'}`);
+      }
+      const slug = nomeArquivoSeguro(filtros.filtroNome || filtros.palavraChave || 'grupo');
+      const nome = slug ? `conversas_${slug}.pdf` : 'conversas.pdf';
+
+      const buffer = await gerarPdfConversas(conversas, {
+        valorEntrada: VALOR_DIRECAO_ENTRADA,
+        titulo: 'Conversas Exportadas',
+        subtitulo: partesSub.join('  |  '),
+      });
+      responderPdf(res, buffer, nome, inline);
+      return;
+    }
+
+    responderJson(res, 404, { erro: 'Rota não encontrada. Consulte GET /api.' });
+  } catch (erro) {
+    if (!res.headersSent) {
+      const status = erro instanceof ErroValidacao ? 400 : 500;
+      responderJson(res, status, { erro: (erro as Error).message });
+    } else if (!res.destroyed) {
+      res.destroy(erro as Error);
+    }
+  }
 }
 
 /**
@@ -262,144 +542,13 @@ export function tratarRequisicaoApi(req: IncomingMessage, res: ServerResponse): 
     return true;
   }
 
-  if (pathname === '/api') {
-    if (ehNavegador(req, url)) {
-      const relatorio = executarDiagnostico({
-        caminhoBanco: cfg.caminhoBanco,
-        apiKeyConfigurada: Boolean(cfg.apiKey),
-      });
-      responderHtml(res, relatorio.ok ? 200 : 503, renderizarHtmlStatus(relatorio));
-      return true;
+  void processarRequisicaoApi(req, res, url, pathname, cfg).catch((erro) => {
+    if (!res.headersSent) {
+      responderJson(res, 500, { erro: (erro as Error).message });
+    } else if (!res.destroyed) {
+      res.destroy(erro as Error);
     }
-    responderJson(res, 200, catalogoEndpoints());
-    return true;
-  }
-
-  if (pathname === '/api/status') {
-    const relatorio = executarDiagnostico({
-      caminhoBanco: cfg.caminhoBanco,
-      apiKeyConfigurada: Boolean(cfg.apiKey),
-    });
-    const status = relatorio.ok ? 200 : 503;
-    if (ehNavegador(req, url)) {
-      responderHtml(res, status, renderizarHtmlStatus(relatorio));
-    } else {
-      responderJson(res, status, relatorio);
-    }
-    return true;
-  }
-
-  if (pathname === '/api/health') {
-    responderJson(res, 200, {
-      ok: true,
-      bancoDisponivel: fs.existsSync(cfg.caminhoBanco),
-    });
-    return true;
-  }
-
-  if (!autorizar(req, url, cfg.apiKey)) {
-    responderJson(res, 401, { erro: 'Não autorizado. Informe API_KEY válida.' });
-    return true;
-  }
-
-  if (!fs.existsSync(cfg.caminhoBanco)) {
-    responderJson(res, 503, { erro: `Banco SQLite não encontrado em "${cfg.caminhoBanco}".` });
-    return true;
-  }
-
-  try {
-    if (pathname === '/api/conversas/todas') {
-      const opcoes = lerOpcoesTodas(url);
-      const resultado = listarTodasConversas(cfg.caminhoBanco, opcoes);
-      responderJson(res, 200, {
-        valorEntrada: VALOR_DIRECAO_ENTRADA,
-        ...resultado,
-      });
-      return true;
-    }
-
-    if (pathname === '/api/conversas/todas/stream') {
-      const opcoes = lerOpcoesStream(url);
-      void responderStreamTodas(res, cfg.caminhoBanco, opcoes).catch((erro) => {
-        if (!res.headersSent) {
-          responderJson(res, 500, { erro: (erro as Error).message });
-        } else if (!res.destroyed) {
-          res.destroy(erro as Error);
-        }
-      });
-      return true;
-    }
-
-    if (pathname === '/api/conversas') {
-      const filtroNome = (url.searchParams.get('filtro') ?? '').trim();
-      const palavraChave = (url.searchParams.get('palavra') ?? '').trim();
-
-      if (!filtroNome && !palavraChave) {
-        const opcoes = lerOpcoesTodas(url);
-        const resultado = listarTodasConversas(cfg.caminhoBanco, opcoes);
-        responderJson(res, 200, {
-          valorEntrada: VALOR_DIRECAO_ENTRADA,
-          ...resultado,
-        });
-        return true;
-      }
-
-      const filtros = lerFiltros(url, cfg.limiteMensagens);
-      const mensagens = buscarMensagens(cfg.caminhoBanco, filtros);
-      const conversas = agruparConversas(mensagens);
-      responderJson(res, 200, {
-        valorEntrada: VALOR_DIRECAO_ENTRADA,
-        totalMensagens: mensagens.length,
-        limiteAtingido: cfg.limiteMensagens > 0 && mensagens.length >= cfg.limiteMensagens,
-        conversas,
-      });
-      return true;
-    }
-
-    if (pathname.startsWith('/api/conversas/')) {
-      const segmento = pathname.slice('/api/conversas/'.length);
-      if (!segmento || segmento.includes('/')) {
-        responderJson(res, 404, { erro: 'Rota não encontrada. Consulte GET /api.' });
-        return true;
-      }
-      let id: string;
-      try {
-        id = decodeURIComponent(segmento);
-      } catch {
-        responderJson(res, 400, { erro: 'ID de conversa inválido.' });
-        return true;
-      }
-      const conversa = buscarConversaPorId(cfg.caminhoBanco, id);
-      if (!conversa) {
-        responderJson(res, 404, { erro: `Conversa "${id}" não encontrada.` });
-        return true;
-      }
-      responderJson(res, 200, {
-        valorEntrada: VALOR_DIRECAO_ENTRADA,
-        conversa,
-      });
-      return true;
-    }
-
-    if (pathname === '/api/csv') {
-      const filtros = lerFiltros(url, cfg.limiteMensagens);
-      const mensagens = buscarMensagens(cfg.caminhoBanco, filtros);
-      const conversas = agruparConversas(mensagens);
-      const detalhado = url.searchParams.get('modo') === 'detalhado';
-      const csv = detalhado
-        ? gerarCsvDetalhado(conversas, SEPARADOR_CSV, VALOR_DIRECAO_ENTRADA)
-        : gerarCsvResumo(conversas, SEPARADOR_CSV, VALOR_DIRECAO_ENTRADA);
-      const nome = detalhado ? 'conversas_detalhado.csv' : 'conversas.csv';
-      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-      res.setHeader('Content-Disposition', `attachment; filename="${nome}"`);
-      res.end(csv);
-      return true;
-    }
-
-    responderJson(res, 404, { erro: 'Rota não encontrada. Consulte GET /api.' });
-  } catch (erro) {
-    responderJson(res, 400, { erro: (erro as Error).message });
-  }
+  });
 
   return true;
 }

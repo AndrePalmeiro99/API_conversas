@@ -39,6 +39,7 @@ const camposPeriodo = $<HTMLDivElement>('campos-periodo');
 const btnBuscar = $<HTMLButtonElement>('btn-buscar');
 const btnResumo = $<HTMLButtonElement>('btn-csv-resumo');
 const btnDetalhado = $<HTMLButtonElement>('btn-csv-detalhado');
+const btnPdfGrupo = $<HTMLButtonElement>('btn-pdf-grupo');
 const status = $<HTMLParagraphElement>('status');
 const lista = $<HTMLElement>('lista-conversas');
 const painel = $<HTMLElement>('painel-chat');
@@ -94,7 +95,7 @@ async function buscar(): Promise<void> {
     if (!resp.ok) throw new Error(json.erro ?? 'Erro na consulta.');
     dados = json as Resposta;
     const temDados = dados.conversas.length > 0;
-    btnResumo.disabled = btnDetalhado.disabled = !temDados;
+    btnResumo.disabled = btnDetalhado.disabled = btnPdfGrupo.disabled = !temDados;
     setStatus(
       temDados
         ? `${dados.conversas.length} conversa(s) · ${dados.totalMensagens} mensagem(ns)` +
@@ -140,8 +141,11 @@ function renderChat(c: Conversa): void {
   const termo = inPalavra.value.trim();
   painel.innerHTML = `
     <div class="chat-topo">
-      <h2>${escaparHtml(c.contato_nome)}</h2>
-      <span>${escaparHtml(c.contato_telefone)} · ${escaparHtml(String(c.conversa_id))}</span>
+      <div>
+        <h2>${escaparHtml(c.contato_nome)}</h2>
+        <span>${escaparHtml(c.contato_telefone)} · ${escaparHtml(String(c.conversa_id))}</span>
+      </div>
+      <button id="btn-pdf-conversa" type="button" class="btn btn-mini">Baixar PDF</button>
     </div>
     <div class="mensagens">
       ${c.mensagens
@@ -152,10 +156,19 @@ function renderChat(c: Conversa): void {
         })
         .join('')}
     </div>`;
+  $<HTMLButtonElement>('btn-pdf-conversa').addEventListener('click', () => baixarPdfConversa(c.conversa_id));
 }
 
 function baixar(modo: 'resumo' | 'detalhado'): void {
   window.location.href = `${API_BASE}/api/csv?modo=${modo}&${query()}`;
+}
+
+function baixarPdfGrupo(): void {
+  window.location.href = `${API_BASE}/api/pdf?${query()}`;
+}
+
+function baixarPdfConversa(id: string | number): void {
+  window.location.href = `${API_BASE}/api/conversas/${encodeURIComponent(String(id))}/pdf`;
 }
 
 // Mostra/esconde os campos de período; obrigatórios só quando marcado
@@ -171,3 +184,4 @@ form.addEventListener('submit', (e) => {
 });
 btnResumo.addEventListener('click', () => baixar('resumo'));
 btnDetalhado.addEventListener('click', () => baixar('detalhado'));
+btnPdfGrupo.addEventListener('click', baixarPdfGrupo);

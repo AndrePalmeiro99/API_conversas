@@ -1,7 +1,7 @@
 /**
  * exportar-conversas.ts
  *
- * Lê um banco SQLite (somente leitura) e exporta as conversas de um contato
+ * Lê o banco PostgreSQL (`DATABASE_URL`) e exporta as conversas de um contato
  * para CSV: uma linha por conversa (mensagens concatenadas) e, opcionalmente,
  * um CSV detalhado com uma linha por mensagem.
  *
@@ -15,18 +15,23 @@ import {
   agruparConversas,
   gerarCsvResumo,
   gerarCsvDetalhado,
+  fecharPool,
 } from './server/banco.ts';
+
+if (fs.existsSync('.env')) {
+  process.loadEnvFile?.('.env');
+}
 
 // ============================================================================
 // Parâmetros configuráveis
 // ============================================================================
-const CAMINHO_BANCO = './backup_conversas_20260818.sqlite';
+const DATABASE_URL = (process.env.DATABASE_URL || '').trim();
 const CAMINHO_SAIDA = './conversas.csv';
-const FILTRO_NOME = 'coutbecck';            // busca com LIKE %valor%
+const FILTRO_NOME = 'coutbecck';            // busca com ILIKE %valor%
 const DATA_INICIO = '2026-07-24 00:00:00';
 const DATA_FIM = '2026-07-24 23:59:59';
 const SEPARADOR_CSV = ';';                  // padrão Excel pt-BR
-const VALOR_DIRECAO_ENTRADA = 'Empresa → Contato'; // na view a direção está invertida: este valor = mensagem DO contato
+const VALOR_DIRECAO_ENTRADA = 'Empresa → Contato';
 const GERAR_DETALHADO = true;               // gera também o CSV com uma linha por mensagem
 
 /** Gera o caminho do CSV detalhado: conversas.csv -> conversas_detalhado.csv */
@@ -45,45 +50,51 @@ function gravar(caminho: string, conteudo: string): void {
   }
 }
 
-function main(): void {
-  // 1. Consulta (abre somente leitura; erro se o banco não existir)
-  const mensagens = buscarMensagens(CAMINHO_BANCO, {
-    filtroNome: FILTRO_NOME,
-    dataInicio: DATA_INICIO,
-    dataFim: DATA_FIM,
-  });
-
-  // 2. Sem resultados: avisa e não gera arquivo
-  if (mensagens.length === 0) {
-    console.warn(
-      `Nenhuma mensagem encontrada para "${FILTRO_NOME}" entre ${DATA_INICIO} e ${DATA_FIM}. Nenhum arquivo gerado.`
-    );
-    return;
+async function main(): Promise<void> {
+  if (!DATABASE_URL) {
+    throw new Error('Defina DATABASE_URL no .env ou no ambiente para exportar do PostgreSQL.');
   }
 
-  // 3. Agrupa por conversa e grava os CSVs
-  const conversas = agruparConversas(mensagens);
-  const arquivos: string[] = [];
+  try {
+    // 1. Consulta no PostgreSQL
+    const mensagens = await buscarMensagens(DATABASE_URL, {
+      filtroNome: FILTRO_NOME,
+      dataInicio: DATA_INICIO,
+      dataFim: DATA_FIM,
+    });
 
-  gravar(CAMINHO_SAIDA, gerarCsvResumo(conversas, SEPARADOR_CSV, VALOR_DIRECAO_ENTRADA));
-  arquivos.push(path.resolve(CAMINHO_SAIDA));
+    // 2. Sem resultados: avisa e não gera arquivo
+    if (mensagens.length === 0) {
+      console.warn(
+        `Nenhuma mensagem encontrada para "${FILTRO_NOME}" entre ${DATA_INICIO} e ${DATA_FIM}. Nenhum arquivo gerado.`
+      );
+      return;
+    }
 
-  if (GERAR_DETALHADO) {
-    const det = caminhoDetalhado(CAMINHO_SAIDA);
-    gravar(det, gerarCsvDetalhado(conversas, SEPARADOR_CSV, VALOR_DIRECAO_ENTRADA));
-    arquivos.push(path.resolve(det));
+    // 3. Agrupa por conversa e grava os CSVs
+    const conversas = agruparConversas(mensagens);
+    const arquivos: string[] = [];
+
+    gravar(CAMINHO_SAIDA, gerarCsvResumo(conversas, SEPARADOR_CSV, VALOR_DIRECAO_ENTRADA));
+    arquivos.push(path.resolve(CAMINHO_SAIDA));
+
+    if (GERAR_DETALHADO) {
+      const det = caminhoDetalhado(CAMINHO_SAIDA);
+      gravar(det, gerarCsvDetalhado(conversas, SEPARADOR_CSV, VALOR_DIRECAO_ENTRADA));
+      arquivos.push(path.resolve(det));
+    }
+
+    // 4. Resumo final
+    console.log(`Conversas: ${conversas.length}`);
+    console.log(`Mensagens: ${mensagens.length}`);
+    console.log('Arquivos gerados:');
+    for (const a of arquivos) console.log(`  - ${a}`);
+  } finally {
+    await fecharPool();
   }
-
-  // 4. Resumo final
-  console.log(`Conversas: ${conversas.length}`);
-  console.log(`Mensagens: ${mensagens.length}`);
-  console.log('Arquivos gerados:');
-  for (const a of arquivos) console.log(`  - ${a}`);
 }
 
-try {
-  main();
-} catch (erro) {
+main().catch((erro) => {
   console.error(`Erro: ${(erro as Error).message}`);
   process.exit(1);
-}
+});

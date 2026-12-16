@@ -1,16 +1,14 @@
 /**
  * banco.ts
  *
- * Lógica compartilhada entre o script CLI (exportar-conversas.ts), a
- * API HTTP (server/api.ts) e o servidor de desenvolvimento do Vite (vite.config.ts).
+ * Camada de acesso ao PostgreSQL (`pg.Pool`) e lógica compartilhada de agrupamento/CSV
+ * entre o script CLI (exportar-conversas.ts), a API HTTP (server/api.ts) e o Vite.
  *
- * Usa o módulo nativo `node:sqlite` (Node >= 22.13), sem dependências
- * compiladas — evita o erro de build do better-sqlite3 no Node 24.
+ * Consulta diretamente as tabelas `conversas` e `mensagens`, sem exigir views `vw_*`.
  */
 
-import { DatabaseSync } from 'node:sqlite';
-import fs from 'node:fs';
-import path from 'node:path';
+import { Pool } from 'pg';
+import type { ItemDiagnostico } from './status.ts';
 
 // ============================================================================
 // Tipos
@@ -63,7 +61,7 @@ export type MensagemDetalhe = {
   origem: string | null;
 };
 
-/** Conversa completa do backup (com contagem e mensagens opcionais). */
+/** Conversa completa do banco (com contagem e mensagens opcionais). */
 export type ResumoConversa = {
   conversa_id: string;
   numero_contato: string | null;
@@ -119,52 +117,652 @@ export type ResultadoPaginadoConversas = {
 };
 
 // ============================================================================
-// Banco
+// Pool e datas PostgreSQL
 // ============================================================================
 
-/** Abre o banco em modo somente leitura. Lança erro se não existir. */
-export function abrirBanco(caminho: string): DatabaseSync {
-  if (!fs.existsSync(caminho)) {
-    throw new Error(`Banco não encontrado em "${path.resolve(caminho)}".`);
-  }
-  return new DatabaseSync(caminho, { readOnly: true });
+const DESLOCAMENTO_BRT_MS = 3 * 3600 * 1000;
+const pools = new Map<string, Pool>();
+
+function usaSsl(databaseUrl: string): boolean {
+  const envSsl = (process.env.DATABASE_SSL ?? '').trim().toLowerCase();
+  if (envSsl === 'true' || envSsl === '1' || envSsl === 'sim') return true;
+  if (envSsl === 'false' || envSsl === '0') return false;
+  return /sslmode=(require|verify-ca|verify-full)/i.test(databaseUrl);
 }
 
-/** Busca mensagens filtradas, ordenadas por conversa e criado_em crescente. */
-export function buscarMensagens(caminhoBanco: string, f: Filtros): Mensagem[] {
-  const db = abrirBanco(caminhoBanco);
+function obterPool(databaseUrl: string): Pool {
+  let pool = pools.get(databaseUrl);
+  if (!pool) {
+    pool = new Pool({
+      connectionString: databaseUrl,
+      max: 10,
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 10_000,
+      ...(usaSsl(databaseUrl) ? { ssl: { rejectUnauthorized: false } } : {}),
+    });
+    pools.set(databaseUrl, pool);
+  }
+  return pool;
+}
+
+/** Fecha todos os pools PostgreSQL abertos. */
+export async function fecharPool(): Promise<void> {
+  const lista = [...pools.values()];
+  pools.clear();
+  await Promise.all(lista.map((p) => p.end().catch(() => {})));
+}
+
+/** Retorna `host:porta/banco` sem expor usuário nem senha. */
+export function resumoConexao(databaseUrl: string): string {
   try {
-    // Parâmetros nomeados: nada é interpolado na string SQL
-    const sql = `
-      SELECT m.conversa_id,
-             m.criado_em,
-             m.direcao,
-             m.tipo,
-             m.texto,
-             c.contato_nome,
-             c.contato_telefone
-        FROM vw_mensagens m
-        JOIN vw_conversas c ON c.id = m.conversa_id
-       WHERE c.contato_nome LIKE '%' || @filtro || '%'
-         AND (@palavra IS NULL OR m.conversa_id IN (
-               SELECT k.conversa_id FROM vw_mensagens k
-                WHERE k.texto LIKE '%' || @palavra || '%'))
-         AND (@inicio IS NULL OR m.criado_em >= @inicio)
-         AND (@fim IS NULL OR m.criado_em <= @fim)
-       ORDER BY m.conversa_id, m.criado_em ASC
-       LIMIT @limite
-    `;
-    return db.prepare(sql).all({
-      filtro: f.filtroNome,
-      palavra: f.palavraChave || null,
-      inicio: f.dataInicio || null,
-      fim: f.dataFim || null,
-      limite: f.limite && f.limite > 0 ? f.limite : -1, // -1 = sem limite no SQLite
-    }) as unknown as Mensagem[];
-  } finally {
-    db.close();
+    const u = new URL(databaseUrl);
+    const porta = u.port || '5432';
+    const banco = u.pathname.replace(/^\/+/, '') || 'postgres';
+    return `${u.hostname}:${porta}/${banco}`;
+  } catch {
+    return 'postgresql';
   }
 }
+
+function mascararErroPg(erro: unknown, databaseUrl: string): string {
+  let msg = erro instanceof Error ? erro.message : String(erro);
+  try {
+    const u = new URL(databaseUrl);
+    if (u.password) {
+      msg = msg.split(u.password).join('***');
+      msg = msg.split(decodeURIComponent(u.password)).join('***');
+    }
+  } catch {
+    // URL inválida: mantém mensagem original
+  }
+  return msg;
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+/** Converte timestamp ISO UTC para `YYYY-MM-DD HH:MM:SS` em BRT (-03:00). */
+export function isoParaBrt(valor: string | null | undefined): string | null {
+  if (!valor) return null;
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(valor)) return valor;
+  const ms = Date.parse(valor);
+  if (!Number.isFinite(ms)) return valor;
+  const d = new Date(ms - DESLOCAMENTO_BRT_MS);
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(
+    d.getUTCHours()
+  )}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`;
+}
+
+/** Converte data BRT (`YYYY-MM-DD[ HH:MM[:SS]]`) para prefixo ISO UTC (`YYYY-MM-DDTHH:MM:SS`). */
+export function brtParaUtcIso(valor: string | null | undefined, somarSegundo = false): string | null {
+  if (!valor || !valor.trim()) return null;
+  const limpo = valor.trim().replace('T', ' ');
+  const normalizado = /^\d{4}-\d{2}-\d{2}$/.test(limpo)
+    ? `${limpo} ${somarSegundo ? '23:59:59' : '00:00:00'}`
+    : /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(limpo)
+      ? `${limpo}:00`
+      : limpo;
+
+  const m = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/.exec(normalizado);
+  if (!m) return valor;
+
+  const ms =
+    Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6])) +
+    DESLOCAMENTO_BRT_MS +
+    (somarSegundo ? 1000 : 0);
+
+  const d = new Date(ms);
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}T${pad2(
+    d.getUTCHours()
+  )}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`;
+}
+
+function traduzirDirecao(direcao: string | null): string | null {
+  if (direcao === 'FROM_HUB') return 'Empresa → Contato';
+  if (direcao === 'TO_HUB') return 'Contato → Empresa';
+  return direcao;
+}
+
+// ============================================================================
+// Consultas PostgreSQL
+// ============================================================================
+
+type LinhaConversaPg = {
+  conversa_id: string;
+  numero_contato: string | null;
+  titulo: string | null;
+  status: string | null;
+  status_descricao: string | null;
+  tipo: string | null;
+  criado_em: string | null;
+  atualizado_em: string | null;
+  iniciado_em: string | null;
+  encerrado_em: string | null;
+  ultima_interacao_em: string | null;
+  ultima_msg_texto: string | null;
+  contato_nome: string;
+  contato_telefone: string;
+  agente_nome: string | null;
+  departamento_nome: string | null;
+  canal_nome: string | null;
+  canal_plataforma: string | null;
+};
+
+type LinhaMensagemPg = {
+  id: string;
+  conversa_id: string;
+  criado_em: string | null;
+  direcao: string | null;
+  tipo: string | null;
+  texto: string | null;
+  transcricao: string | null;
+  status: string | null;
+  origem: string | null;
+};
+
+const COLUNAS_CONVERSA = `
+  c.id AS conversa_id,
+  c.numero AS numero_contato,
+  c.titulo,
+  c.status,
+  c.status_descricao,
+  c.tipo,
+  c.criado_em,
+  c.atualizado_em,
+  c.iniciado_em,
+  c.encerrado_em,
+  c.ultima_interacao_em,
+  c.ultima_msg_texto,
+  COALESCE(c.contato_nome, '') AS contato_nome,
+  COALESCE(c.contato_telefone, '') AS contato_telefone,
+  c.agente_nome,
+  c.departamento_nome,
+  c.canal_nome,
+  c.canal_plataforma
+`;
+
+const COLUNAS_MENSAGEM = `
+  m.id,
+  m.conversa_id,
+  m.criado_em,
+  m.direcao,
+  m.tipo,
+  m.texto,
+  m.transcricao,
+  m.status,
+  m.origem
+`;
+
+function mapearConversaBase(row: LinhaConversaPg): Omit<ResumoConversa, 'total_mensagens' | 'mensagens'> {
+  return {
+    conversa_id: row.conversa_id,
+    numero_contato: row.numero_contato,
+    titulo: row.titulo,
+    status: row.status,
+    status_descricao: row.status_descricao,
+    tipo: row.tipo,
+    criado_em: isoParaBrt(row.criado_em),
+    atualizado_em: isoParaBrt(row.atualizado_em),
+    iniciado_em: isoParaBrt(row.iniciado_em),
+    encerrado_em: isoParaBrt(row.encerrado_em),
+    ultima_interacao_em: isoParaBrt(row.ultima_interacao_em),
+    ultima_msg_texto: row.ultima_msg_texto,
+    contato_nome: row.contato_nome ?? '',
+    contato_telefone: row.contato_telefone ?? '',
+    agente_nome: row.agente_nome,
+    departamento_nome: row.departamento_nome,
+    canal_nome: row.canal_nome,
+    canal_plataforma: row.canal_plataforma,
+  };
+}
+
+function mapearMensagemDetalhe(row: LinhaMensagemPg): MensagemDetalhe {
+  return {
+    id: row.id,
+    conversa_id: row.conversa_id,
+    criado_em: isoParaBrt(row.criado_em) ?? '',
+    direcao: traduzirDirecao(row.direcao),
+    tipo: row.tipo,
+    texto: row.texto,
+    transcricao: row.transcricao,
+    status: row.status,
+    origem: row.origem,
+  };
+}
+
+function construirWhereConversas(opcoes: {
+  status?: string | null;
+  dataInicio?: string | null;
+  dataFim?: string | null;
+}): { whereSql: string; params: unknown[] } {
+  const condicoes: string[] = [];
+  const params: unknown[] = [];
+
+  if (opcoes.status) {
+    params.push(opcoes.status);
+    condicoes.push(`c.status = $${params.length}`);
+  }
+  const inicioUtc = brtParaUtcIso(opcoes.dataInicio, false);
+  if (inicioUtc) {
+    params.push(inicioUtc);
+    condicoes.push(`c.criado_em >= $${params.length}`);
+  }
+  const fimUtc = brtParaUtcIso(opcoes.dataFim, true);
+  if (fimUtc) {
+    params.push(fimUtc);
+    condicoes.push(`c.criado_em < $${params.length}`);
+  }
+
+  return {
+    whereSql: condicoes.length > 0 ? `WHERE ${condicoes.join(' AND ')}` : '',
+    params,
+  };
+}
+
+/** Testa se o PostgreSQL responde a `SELECT 1`. */
+export async function testarConexao(databaseUrl: string): Promise<boolean> {
+  if (!databaseUrl.trim()) return false;
+  try {
+    await obterPool(databaseUrl).query('SELECT 1');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Busca mensagens filtradas no PostgreSQL, ordenadas por conversa e criado_em crescente. */
+export async function buscarMensagens(databaseUrl: string, f: Filtros): Promise<Mensagem[]> {
+  const pool = obterPool(databaseUrl);
+  const condicoes: string[] = [];
+  const params: unknown[] = [];
+
+  if (f.filtroNome) {
+    params.push(`%${f.filtroNome}%`);
+    condicoes.push(`c.contato_nome ILIKE $${params.length}`);
+  }
+  if (f.palavraChave) {
+    params.push(`%${f.palavraChave}%`);
+    condicoes.push(
+      `EXISTS (SELECT 1 FROM mensagens k WHERE k.conversa_id = m.conversa_id AND k.texto ILIKE $${params.length})`
+    );
+  }
+  const inicioUtc = brtParaUtcIso(f.dataInicio, false);
+  if (inicioUtc) {
+    params.push(inicioUtc);
+    condicoes.push(`m.criado_em >= $${params.length}`);
+  }
+  const fimUtc = brtParaUtcIso(f.dataFim, true);
+  if (fimUtc) {
+    params.push(fimUtc);
+    condicoes.push(`m.criado_em < $${params.length}`);
+  }
+
+  const whereSql = condicoes.length > 0 ? `WHERE ${condicoes.join(' AND ')}` : '';
+  let limitSql = '';
+  if (f.limite && f.limite > 0) {
+    params.push(Math.trunc(f.limite));
+    limitSql = `LIMIT $${params.length}`;
+  }
+
+  const sql = `
+    SELECT m.conversa_id,
+           m.criado_em,
+           m.direcao,
+           m.tipo,
+           m.texto,
+           c.contato_nome,
+           c.contato_telefone
+      FROM mensagens m
+      JOIN conversas c ON c.id = m.conversa_id
+      ${whereSql}
+     ORDER BY m.conversa_id, m.criado_em ASC
+     ${limitSql}
+  `;
+
+  const res = await pool.query<{
+    conversa_id: string;
+    criado_em: string | null;
+    direcao: string | null;
+    tipo: string | null;
+    texto: string | null;
+    contato_nome: string | null;
+    contato_telefone: string | null;
+  }>(sql, params);
+
+  return res.rows.map((r) => ({
+    conversa_id: r.conversa_id,
+    criado_em: isoParaBrt(r.criado_em) ?? '',
+    direcao: traduzirDirecao(r.direcao),
+    tipo: r.tipo,
+    texto: r.texto,
+    contato_nome: r.contato_nome,
+    contato_telefone: r.contato_telefone,
+  }));
+}
+
+async function anexarMensagensOuContagens(
+  pool: Pool,
+  linhas: LinhaConversaPg[],
+  incluirMensagens: boolean
+): Promise<ResumoConversa[]> {
+  if (linhas.length === 0) return [];
+  const ids = linhas.map((l) => l.conversa_id);
+
+  if (incluirMensagens) {
+    const resMsgs = await pool.query<LinhaMensagemPg>(
+      `SELECT ${COLUNAS_MENSAGEM}
+         FROM mensagens m
+        WHERE m.conversa_id = ANY($1::text[])
+        ORDER BY m.conversa_id, m.criado_em ASC`,
+      [ids]
+    );
+
+    const porConversa = new Map<string, MensagemDetalhe[]>();
+    for (const row of resMsgs.rows) {
+      const msg = mapearMensagemDetalhe(row);
+      let lista = porConversa.get(msg.conversa_id);
+      if (!lista) {
+        lista = [];
+        porConversa.set(msg.conversa_id, lista);
+      }
+      lista.push(msg);
+    }
+
+    return linhas.map((l) => {
+      const msgs = porConversa.get(l.conversa_id) ?? [];
+      return {
+        ...mapearConversaBase(l),
+        total_mensagens: msgs.length,
+        mensagens: msgs,
+      };
+    });
+  }
+
+  const resCont = await pool.query<{ conversa_id: string; total: number }>(
+    `SELECT conversa_id, COUNT(*)::int AS total
+       FROM mensagens
+      WHERE conversa_id = ANY($1::text[])
+      GROUP BY conversa_id`,
+    [ids]
+  );
+
+  const mapaCont = new Map<string, number>();
+  for (const row of resCont.rows) {
+    mapaCont.set(row.conversa_id, row.total);
+  }
+
+  return linhas.map((l) => ({
+    ...mapearConversaBase(l),
+    total_mensagens: mapaCont.get(l.conversa_id) ?? 0,
+  }));
+}
+
+/** Lista conversas do PostgreSQL de forma paginada. */
+export async function listarTodasConversas(
+  databaseUrl: string,
+  opcoes: OpcoesTodasConversas = {}
+): Promise<ResultadoPaginadoConversas> {
+  const pool = obterPool(databaseUrl);
+  const pagina = Math.max(1, Math.trunc(opcoes.pagina ?? 1));
+  const porPagina = Math.min(500, Math.max(1, Math.trunc(opcoes.porPagina ?? 50)));
+  const ordemSql = opcoes.ordem === 'asc' ? 'ASC' : 'DESC';
+  const offset = (pagina - 1) * porPagina;
+  const incluirMensagens = opcoes.incluirMensagens === true;
+
+  const { whereSql, params } = construirWhereConversas(opcoes);
+
+  const resTotal = await pool.query<{ total: number }>(
+    `SELECT COUNT(*)::int AS total FROM conversas c ${whereSql}`,
+    params
+  );
+  const totalConversas = resTotal.rows[0]?.total ?? 0;
+
+  const paramsPagina = [...params, porPagina, offset];
+  const resLinhas = await pool.query<LinhaConversaPg>(
+    `SELECT ${COLUNAS_CONVERSA}
+       FROM conversas c
+       ${whereSql}
+      ORDER BY c.criado_em ${ordemSql}, c.id ${ordemSql}
+      LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+    paramsPagina
+  );
+
+  const conversas = await anexarMensagensOuContagens(pool, resLinhas.rows, incluirMensagens);
+  const totalPaginas = totalConversas === 0 ? 0 : Math.ceil(totalConversas / porPagina);
+
+  return {
+    pagina,
+    porPagina,
+    totalConversas,
+    totalPaginas,
+    temProxima: pagina < totalPaginas,
+    conversas,
+  };
+}
+
+/** Busca uma conversa específica pelo ID no PostgreSQL com todas as suas mensagens. */
+export async function buscarConversaPorId(
+  databaseUrl: string,
+  conversaId: string
+): Promise<ResumoConversa | null> {
+  const pool = obterPool(databaseUrl);
+  const resConv = await pool.query<LinhaConversaPg>(
+    `SELECT ${COLUNAS_CONVERSA} FROM conversas c WHERE c.id = $1`,
+    [conversaId]
+  );
+  const conv = resConv.rows[0];
+  if (!conv) return null;
+
+  const resMsgs = await pool.query<LinhaMensagemPg>(
+    `SELECT ${COLUNAS_MENSAGEM}
+       FROM mensagens m
+      WHERE m.conversa_id = $1
+      ORDER BY m.criado_em ASC`,
+    [conversaId]
+  );
+  const mensagens = resMsgs.rows.map(mapearMensagemDetalhe);
+
+  return {
+    ...mapearConversaBase(conv),
+    total_mensagens: mensagens.length,
+    mensagens,
+  };
+}
+
+/** Gera conversas em lotes via keyset pagination para streaming NDJSON sem carregar tudo na RAM. */
+export async function* gerarTodasConversas(
+  databaseUrl: string,
+  opcoes: OpcoesStreamConversas = {}
+): AsyncGenerator<ResumoConversa> {
+  const pool = obterPool(databaseUrl);
+  const asc = opcoes.ordem === 'asc';
+  const ordemSql = asc ? 'ASC' : 'DESC';
+  const opComp = asc ? '>' : '<';
+  const incluirMensagens = opcoes.incluirMensagens === true;
+  const limiteMax = opcoes.limite && opcoes.limite > 0 ? Math.trunc(opcoes.limite) : Infinity;
+
+  const { whereSql, params } = construirWhereConversas(opcoes);
+  let cursorCriado: string | null = null;
+  let cursorId: string | null = null;
+  let enviadas = 0;
+
+  while (enviadas < limiteMax) {
+    const tamanhoLote = Number.isFinite(limiteMax) ? Math.min(500, limiteMax - enviadas) : 500;
+    const paramsLote = [...params];
+    const filtrosLote: string[] = whereSql ? [whereSql.replace(/^WHERE\s+/i, '')] : [];
+
+    if (cursorId !== null) {
+      paramsLote.push(cursorCriado ?? '', cursorId);
+      const p1 = paramsLote.length - 1;
+      const p2 = paramsLote.length;
+      filtrosLote.push(`(COALESCE(c.criado_em, ''), c.id) ${opComp} ($${p1}, $${p2})`);
+    }
+
+    paramsLote.push(tamanhoLote);
+    const whereFinal = filtrosLote.length > 0 ? `WHERE ${filtrosLote.join(' AND ')}` : '';
+    const resLote = await pool.query<LinhaConversaPg>(
+      `SELECT ${COLUNAS_CONVERSA}
+         FROM conversas c
+         ${whereFinal}
+        ORDER BY c.criado_em ${ordemSql}, c.id ${ordemSql}
+        LIMIT $${paramsLote.length}`,
+      paramsLote
+    );
+
+    if (resLote.rows.length === 0) break;
+
+    const itens = await anexarMensagensOuContagens(pool, resLote.rows, incluirMensagens);
+    for (const item of itens) {
+      yield item;
+      enviadas++;
+    }
+
+    const ultima = resLote.rows[resLote.rows.length - 1];
+    cursorCriado = ultima.criado_em ?? '';
+    cursorId = ultima.conversa_id;
+
+    if (resLote.rows.length < tamanhoLote) break;
+  }
+}
+
+/** Diagnóstico rápido das tabelas PostgreSQL para a página `/api` e `/api/status`. */
+export async function diagnosticarBanco(databaseUrl: string): Promise<ItemDiagnostico[]> {
+  const itens: ItemDiagnostico[] = [];
+  const destinoSeguro = resumoConexao(databaseUrl);
+  const pool = obterPool(databaseUrl);
+
+  itens.push({
+    nome: 'Banco PostgreSQL configurado',
+    rota: 'DATABASE_URL',
+    status: 'ok',
+    detalhe: `Destino configurado: ${destinoSeguro}`,
+  });
+
+  try {
+    const t0 = Date.now();
+    await pool.query('SELECT 1');
+    itens.push({
+      nome: 'Conexão PostgreSQL',
+      rota: 'SELECT 1',
+      status: 'ok',
+      detalhe: `Conectado em ${destinoSeguro}`,
+      tempoMs: Date.now() - t0,
+    });
+  } catch (erro) {
+    const detalhe = mascararErroPg(erro, databaseUrl);
+    itens.push({
+      nome: 'Conexão PostgreSQL',
+      rota: 'SELECT 1',
+      status: 'erro',
+      detalhe,
+    });
+    const pendentes: Array<[string, string]> = [
+      ['Todas as conversas', 'GET /api/conversas/todas'],
+      ['Detalhe de conversa e mensagens', 'GET /api/conversas/:id'],
+      ['Streaming NDJSON', 'GET /api/conversas/todas/stream'],
+      ['Busca filtrada, CSV e PDF', 'GET /api/conversas | GET /api/csv | GET /api/pdf'],
+    ];
+    for (const [nome, rota] of pendentes) {
+      itens.push({ nome, rota, status: 'erro', detalhe: 'Indisponível porque falhou a conexão PostgreSQL' });
+    }
+    return itens;
+  }
+
+  let exemploId: string | null = null;
+  try {
+    const t1 = Date.now();
+    const resCount = await pool.query<{ total: number }>('SELECT COUNT(*)::int AS total FROM conversas');
+    const resFirst = await pool.query<{ id: string }>(
+      'SELECT id FROM conversas ORDER BY criado_em DESC LIMIT 1'
+    );
+    const total = resCount.rows[0]?.total ?? 0;
+    exemploId = resFirst.rows[0]?.id ?? null;
+    itens.push({
+      nome: 'Todas as conversas',
+      rota: 'GET /api/conversas/todas',
+      status: 'ok',
+      detalhe: `${total.toLocaleString('pt-BR')} conversas disponíveis`,
+      tempoMs: Date.now() - t1,
+    });
+  } catch (erro) {
+    itens.push({
+      nome: 'Todas as conversas',
+      rota: 'GET /api/conversas/todas',
+      status: 'erro',
+      detalhe: mascararErroPg(erro, databaseUrl),
+    });
+  }
+
+  try {
+    const t2 = Date.now();
+    if (exemploId) {
+      await pool.query('SELECT COUNT(*)::int AS total FROM mensagens WHERE conversa_id = $1', [exemploId]);
+    } else {
+      await pool.query('SELECT 1 FROM mensagens LIMIT 1');
+    }
+    itens.push({
+      nome: 'Detalhe de conversa e mensagens',
+      rota: 'GET /api/conversas/:id',
+      status: 'ok',
+      detalhe: 'Leitura de mensagens por conversa funcionando',
+      tempoMs: Date.now() - t2,
+    });
+  } catch (erro) {
+    itens.push({
+      nome: 'Detalhe de conversa e mensagens',
+      rota: 'GET /api/conversas/:id',
+      status: 'erro',
+      detalhe: mascararErroPg(erro, databaseUrl),
+    });
+  }
+
+  try {
+    const t3 = Date.now();
+    await pool.query('SELECT id FROM conversas ORDER BY criado_em DESC LIMIT 1');
+    itens.push({
+      nome: 'Streaming NDJSON',
+      rota: 'GET /api/conversas/todas/stream',
+      status: 'ok',
+      detalhe: 'Streaming de conversas operacional',
+      tempoMs: Date.now() - t3,
+    });
+  } catch (erro) {
+    itens.push({
+      nome: 'Streaming NDJSON',
+      rota: 'GET /api/conversas/todas/stream',
+      status: 'erro',
+      detalhe: mascararErroPg(erro, databaseUrl),
+    });
+  }
+
+  try {
+    const t4 = Date.now();
+    await pool.query(
+      'SELECT m.id FROM mensagens m JOIN conversas c ON c.id = m.conversa_id LIMIT 1'
+    );
+    itens.push({
+      nome: 'Busca filtrada, CSV e PDF',
+      rota: 'GET /api/conversas | GET /api/csv | GET /api/pdf',
+      status: 'ok',
+      detalhe: 'Tabelas de busca e exportação CSV/PDF disponíveis',
+      tempoMs: Date.now() - t4,
+    });
+  } catch (erro) {
+    itens.push({
+      nome: 'Busca filtrada, CSV e PDF',
+      rota: 'GET /api/conversas | GET /api/csv | GET /api/pdf',
+      status: 'erro',
+      detalhe: mascararErroPg(erro, databaseUrl),
+    });
+  }
+
+  return itens;
+}
+
+// ============================================================================
+// Agrupamento e CSV
+// ============================================================================
 
 /** Agrupa mensagens por conversa_id usando Map (preserva ordem de inserção). */
 export function agruparConversas(mensagens: Mensagem[]): Conversa[] {
@@ -194,248 +792,6 @@ export function agruparConversas(mensagens: Mensagem[]): Conversa[] {
   }
   return [...mapa.values()];
 }
-
-const COLUNAS_CONVERSA = `
-  c.id AS conversa_id,
-  c.numero AS numero_contato,
-  c.titulo,
-  c.status,
-  c.status_descricao,
-  c.tipo,
-  datetime(c.criado_em, '-3 hours') AS criado_em,
-  datetime(c.atualizado_em, '-3 hours') AS atualizado_em,
-  datetime(c.iniciado_em, '-3 hours') AS iniciado_em,
-  datetime(c.encerrado_em, '-3 hours') AS encerrado_em,
-  datetime(c.ultima_interacao_em, '-3 hours') AS ultima_interacao_em,
-  c.ultima_msg_texto,
-  COALESCE(c.contato_nome, '') AS contato_nome,
-  COALESCE(c.contato_telefone, '') AS contato_telefone,
-  c.agente_nome,
-  c.departamento_nome,
-  c.canal_nome,
-  c.canal_plataforma
-`;
-
-const COLUNAS_MENSAGEM = `
-  m.id,
-  m.conversa_id,
-  datetime(m.criado_em, '-3 hours') AS criado_em,
-  CASE m.direcao
-    WHEN 'FROM_HUB' THEN 'Empresa → Contato'
-    WHEN 'TO_HUB'   THEN 'Contato → Empresa'
-    ELSE m.direcao
-  END AS direcao,
-  m.tipo,
-  m.texto,
-  m.transcricao,
-  m.status,
-  m.origem
-`;
-
-const WHERE_CONVERSAS = `
-  WHERE (@status IS NULL OR c.status = @status)
-    AND (@inicio IS NULL OR c.criado_em >= replace(datetime(@inicio, '+3 hours'), ' ', 'T'))
-    AND (@fim IS NULL OR c.criado_em < replace(datetime(@fim, '+3 hours', '+1 second'), ' ', 'T'))
-`;
-
-function filtrosConversasParams(opcoes: {
-  status?: string | null;
-  dataInicio?: string | null;
-  dataFim?: string | null;
-}) {
-  return {
-    status: opcoes.status || null,
-    inicio: opcoes.dataInicio || null,
-    fim: opcoes.dataFim || null,
-  };
-}
-
-/** Lista conversas do backup de forma paginada, usando índices da tabela `conversas`. */
-export function listarTodasConversas(
-  caminhoBanco: string,
-  opcoes: OpcoesTodasConversas = {}
-): ResultadoPaginadoConversas {
-  const pagina = Math.max(1, Math.trunc(opcoes.pagina ?? 1));
-  const porPagina = Math.min(500, Math.max(1, Math.trunc(opcoes.porPagina ?? 50)));
-  const ordemSql = opcoes.ordem === 'asc' ? 'ASC' : 'DESC';
-  const offset = (pagina - 1) * porPagina;
-  const incluirMensagens = opcoes.incluirMensagens === true;
-  const paramsFiltro = filtrosConversasParams(opcoes);
-
-  const db = abrirBanco(caminhoBanco);
-  try {
-    const { total } = db
-      .prepare(`SELECT COUNT(*) AS total FROM conversas c ${WHERE_CONVERSAS}`)
-      .get(paramsFiltro) as unknown as { total: number };
-
-    const linhas = db
-      .prepare(
-        `SELECT ${COLUNAS_CONVERSA}
-           FROM conversas c
-           ${WHERE_CONVERSAS}
-           ORDER BY c.criado_em ${ordemSql}, c.id ${ordemSql}
-           LIMIT @porPagina OFFSET @offset`
-      )
-      .all({ ...paramsFiltro, porPagina, offset }) as unknown as Omit<ResumoConversa, 'total_mensagens' | 'mensagens'>[];
-
-    let conversas: ResumoConversa[] = [];
-
-    if (linhas.length > 0) {
-      const ids = linhas.map((c) => c.conversa_id);
-      const placeholders = ids.map(() => '?').join(',');
-
-      if (incluirMensagens) {
-        const mensagens = db
-          .prepare(
-            `SELECT ${COLUNAS_MENSAGEM}
-               FROM mensagens m
-              WHERE m.conversa_id IN (${placeholders})
-              ORDER BY m.conversa_id, m.criado_em ASC`
-          )
-          .all(...ids) as unknown as MensagemDetalhe[];
-
-        const porConversa = new Map<string, MensagemDetalhe[]>();
-        for (const msg of mensagens) {
-          let lista = porConversa.get(msg.conversa_id);
-          if (!lista) {
-            lista = [];
-            porConversa.set(msg.conversa_id, lista);
-          }
-          lista.push(msg);
-        }
-
-        conversas = linhas.map((c) => {
-          const msgs = porConversa.get(c.conversa_id) ?? [];
-          return {
-            ...c,
-            total_mensagens: msgs.length,
-            mensagens: msgs,
-          };
-        });
-      } else {
-        const contagens = db
-          .prepare(
-            `SELECT conversa_id, COUNT(*) AS total
-               FROM mensagens
-              WHERE conversa_id IN (${placeholders})
-              GROUP BY conversa_id`
-          )
-          .all(...ids) as unknown as { conversa_id: string; total: number }[];
-
-        const mapaContagem = new Map<string, number>();
-        for (const row of contagens) {
-          mapaContagem.set(row.conversa_id, row.total);
-        }
-
-        conversas = linhas.map((c) => ({
-          ...c,
-          total_mensagens: mapaContagem.get(c.conversa_id) ?? 0,
-        }));
-      }
-    }
-
-    const totalPaginas = total === 0 ? 0 : Math.ceil(total / porPagina);
-    return {
-      pagina,
-      porPagina,
-      totalConversas: total,
-      totalPaginas,
-      temProxima: pagina < totalPaginas,
-      conversas,
-    };
-  } finally {
-    db.close();
-  }
-}
-
-/** Busca uma única conversa pelo ID com todas as suas mensagens em ordem cronológica. */
-export function buscarConversaPorId(caminhoBanco: string, conversaId: string): ResumoConversa | null {
-  const db = abrirBanco(caminhoBanco);
-  try {
-    const conversa = db
-      .prepare(`SELECT ${COLUNAS_CONVERSA} FROM conversas c WHERE c.id = @id`)
-      .get({ id: conversaId }) as unknown as Omit<ResumoConversa, 'total_mensagens' | 'mensagens'> | undefined;
-
-    if (!conversa) return null;
-
-    const mensagens = db
-      .prepare(
-        `SELECT ${COLUNAS_MENSAGEM}
-           FROM mensagens m
-          WHERE m.conversa_id = @id
-          ORDER BY m.criado_em ASC`
-      )
-      .all({ id: conversaId }) as unknown as MensagemDetalhe[];
-
-    return {
-      ...conversa,
-      total_mensagens: mensagens.length,
-      mensagens,
-    };
-  } finally {
-    db.close();
-  }
-}
-
-/** Gera todas as conversas do backup sob demanda para streaming NDJSON sem carregar tudo na RAM. */
-export function* gerarTodasConversas(
-  caminhoBanco: string,
-  opcoes: OpcoesStreamConversas = {}
-): Generator<ResumoConversa> {
-  const ordemSql = opcoes.ordem === 'asc' ? 'ASC' : 'DESC';
-  const incluirMensagens = opcoes.incluirMensagens === true;
-  const limite = opcoes.limite && opcoes.limite > 0 ? Math.trunc(opcoes.limite) : -1;
-  const paramsFiltro = filtrosConversasParams(opcoes);
-
-  const db = abrirBanco(caminhoBanco);
-  try {
-    const stmtConv = db.prepare(
-      `SELECT ${COLUNAS_CONVERSA}
-         FROM conversas c
-         ${WHERE_CONVERSAS}
-         ORDER BY c.criado_em ${ordemSql}, c.id ${ordemSql}
-         LIMIT @limite`
-    );
-
-    const stmtMsgs = incluirMensagens
-      ? db.prepare(
-          `SELECT ${COLUNAS_MENSAGEM}
-             FROM mensagens m
-            WHERE m.conversa_id = ?
-            ORDER BY m.criado_em ASC`
-        )
-      : null;
-
-    const stmtCount = !incluirMensagens
-      ? db.prepare('SELECT COUNT(*) AS total FROM mensagens WHERE conversa_id = ?')
-      : null;
-
-    for (const row of stmtConv.iterate({ ...paramsFiltro, limite }) as IterableIterator<
-      Omit<ResumoConversa, 'total_mensagens' | 'mensagens'>
-    >) {
-      if (stmtMsgs) {
-        const mensagens = stmtMsgs.all(row.conversa_id) as unknown as MensagemDetalhe[];
-        yield {
-          ...row,
-          total_mensagens: mensagens.length,
-          mensagens,
-        };
-      } else {
-        const res = stmtCount!.get(row.conversa_id) as unknown as { total: number } | undefined;
-        yield {
-          ...row,
-          total_mensagens: res?.total ?? 0,
-        };
-      }
-    }
-  } finally {
-    db.close();
-  }
-}
-
-// ============================================================================
-// CSV
-// ============================================================================
 
 /** Retorna DE e PARA conforme a direção da mensagem. */
 export function deParaPorDirecao(

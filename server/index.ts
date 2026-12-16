@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { tratarRequisicaoApi } from './api.ts';
+import { resumoConexao } from './banco.ts';
 import { ehNavegador, executarDiagnostico, renderizarHtmlStatus } from './status.ts';
 
 if (fs.existsSync('.env')) {
@@ -41,14 +42,21 @@ function servirArquivoEstatico(
 
   if (!fs.existsSync(distDir)) {
     if (pathname === '/' && ehNavegador(req, url)) {
-      const relatorio = executarDiagnostico({
-        caminhoBanco: process.env.CAMINHO_BANCO || './backup_conversas_20260818.sqlite',
+      void executarDiagnostico({
+        databaseUrl: (process.env.DATABASE_URL || '').trim(),
         apiKeyConfigurada: Boolean(process.env.API_KEY),
-      });
-      res.statusCode = relatorio.ok ? 200 : 503;
-      res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.setHeader('Cache-Control', 'no-store');
-      res.end(renderizarHtmlStatus(relatorio));
+      })
+        .then((relatorio) => {
+          res.statusCode = relatorio.ok ? 200 : 503;
+          res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          res.end(renderizarHtmlStatus(relatorio));
+        })
+        .catch((erro) => {
+          res.statusCode = 500;
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.end(JSON.stringify({ erro: (erro as Error).message }));
+        });
       return;
     }
 
@@ -107,7 +115,11 @@ if (executadoDiretamente) {
   const server = criarServidorApi();
   server.listen(PORT, HOST, () => {
     const base = `http://${HOST}:${PORT}`;
-    console.log(`API e interface rodando em ${base}`);
+    const databaseUrl = (process.env.DATABASE_URL || '').trim();
+    const modoBanco = databaseUrl
+      ? `PostgreSQL (${resumoConexao(databaseUrl)})`
+      : 'PostgreSQL (DATABASE_URL não configurada)';
+    console.log(`API e interface rodando em ${base} · banco: ${modoBanco}`);
     console.log(`  GET ${base}/`);
     console.log(`  GET ${base}/api`);
     console.log(`  GET ${base}/api/status`);
@@ -115,7 +127,9 @@ if (executadoDiretamente) {
     console.log(`  GET ${base}/api/conversas/todas`);
     console.log(`  GET ${base}/api/conversas/todas/stream`);
     console.log(`  GET ${base}/api/conversas/:id`);
+    console.log(`  GET ${base}/api/conversas/:id/pdf`);
     console.log(`  GET ${base}/api/conversas`);
     console.log(`  GET ${base}/api/csv`);
+    console.log(`  GET ${base}/api/pdf`);
   });
 }
